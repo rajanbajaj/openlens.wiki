@@ -28,9 +28,126 @@ only after crawl + index; the Postgres seen-set dedupes twins.
 `POST /api/v1/frontier/clear` pauses, deletes queued rows, and
 purges the topic so published messages cannot refill the queue.
 
+Members join the group on the **first poll**, which runs only after
+the initial store-backlog drain (`_drain_once`). Zero members during
+a deep drain is expected; flapping membership afterwards means a
+drain outran `max_poll_interval_ms` (900 s) and the broker kicked
+the member mid-drain. Watch heartbeats + `queue_depth`, not the
+member count — see
+[kafka-group-fewer-members-than-crawlers](https://github.com/rajanbajaj/openlens/blob/main/docs/troubleshoots/kafka-group-fewer-members-than-crawlers.md).
+
+## Fetch outcomes, retries, and trap defense
+
+Each claim costs at most 3 fetch attempts (`max_attempts_per_url`;
+retries surface across `crawl()` calls, one fetch per URL per call):
+
+- **Terminal on first hit:** any 4xx, `invalid url`
+  (non-http(s) scheme, hostless URL, archive-wrapped `mailto:`),
+  empty fetch, content-type/quality skips. No requeue.
+- **Retried:** 429 and 5xx, fetch timeouts and transport errors.
+- Every attempt emits one `crawl.page` analytics event, so the
+  admin Crawler card counts *attempts*, not URLs.
+
+Quality-skipped pages never expand outlinks, and junk nav never
+leaves extraction — but hosts with thousands of near-empty pages
+(demo farms, doc mirrors) still burn one fetch each. Bound them
+with `domain_policies` (`configs/default.yaml`): `max_pages` caps
+fetches per domain per run, `rate_limit_s` spaces hits (arxiv.org
+ships at 3.0 s), `max_depth` caps link-following, `allow: false`
+cuts the host entirely. For never-succeed hosts (bot-wall 401s,
+tarpitted timeouts) prefer `deny_domains`/tight budgets over
+repeated full-price failures.
+
+## Scaling crawler throughput
+
+Each worker fetches pages sequentially, so per-worker rate is ~1 page
+per (fetch + politeness wait + index writes). Scale in this order:
+
+1. **Replicas** (no code change): `--scale crawler=N`, up to **12**
+   (one per `crawl.urls` partition; more replicas idle). On the
+   release host this is `CRAWLER_SCALE` in `release.env`. Watch
+   `kafka_lag_total` first — scale only when lag grows.
+2. **Per-poll budget** (config): `kafka.max_pages_per_poll`
+   (default 25) amortizes poll/commit overhead. Keep worst-case poll
+   work under ~1/4 of `kafka.max_poll_interval_ms` (900s); past that
+   the broker mistakes a busy consumer for a dead one and rebalances.
+3. **Link fan-out** is already batched: one broker flush per drain,
+   not one round-trip per link.
+
+**Connection math** (Postgres is the ceiling): each process holds ~2
+pools × `OPENLENS_PG_POOL_SIZE` (default 5 → ~10 server connections);
+the backend holds one more pool on the replica when it is enabled.
+Provision
+`(replicas + 1) × 2 × pool_size + headroom` via
+`POSTGRES_MAX_CONNECTIONS` (compose default 200 — covers 12 replicas
+at pool 5). We hit `sorry, too many clients` before this knob
+existed; do not scale replicas without it. Lowering pool size helps
+only past this; a sequential worker rarely needs 5 concurrent
+connections.
+
+While scaling, watch PG CPU/IO and `pg_stat_activity` wait events —
+every page costs upserts plus index maintenance, and search latency
+(`custom_index` provider time) degrades if the DB saturates.
+
+## Worker throughput diagnostics
+
+Each heartbeat carries cumulative intake counters (`pages`, `tokens`,
+`errors` with an `at` timestamp); the API keeps the last two samples
+per worker and serves per-worker `pages_per_min` / `tokens_per_min`
+plus the totals in `GET /api/v1/frontier/workers` and the status
+payload. The admin Workers section shows a cluster aggregate
+(rate + cumulative totals) and a per-worker breakdown. Tokens are
+whitespace-separated words of extracted indexable text — the same
+unit the indexer stores. Rates are null until two samples arrive;
+stat-less beats from older workers neither break the registry nor
+reset the baseline.
+
 ## Ops checklist
 
 - Size Postgres `max_connections` for ~10 per process × workers.
 - Watch consumer lag (status `kafka_lag_total`) before scaling.
 - `scripts/cleanup.sh` wipes indexed + queue data for a fresh crawl.
 - Incidents and fixes: `docs/troubleshoots/`.
+
+## Category backfill (`scripts/backfill_site_categories.py`)
+
+Re-tags already-indexed rows under the current classifier without
+refetching: it pages stored URL+metadata through
+`classify_site_category` and rewrites only stale rows (wrong or
+missing `site_category`, outdated `CATEGORY_RULES_VERSION`).
+
+**When to run it** — after any classifier change ships: a new
+category in `configs/category_domains.yaml`, a retuned
+`classify_site_category` branch, or a `CATEGORY_RULES_VERSION`
+bump. New crawls classify at extraction, so only pre-existing rows
+need it. Safe to run live (500-row pages, row-level rewrites) and
+idempotent — re-running rewrites zero rows.
+
+**When NOT to run it** — it cannot add `description`, `date_modified`,
+`geo_hint`, or chrome-free content; those need a recrawl (raw HTML
+is never stored). It also never deletes or requeues URLs.
+
+**Steps** (release host; the script resolves `src/` itself, but the
+system python has no project deps — run it where the backend
+environment exists):
+
+```bash
+cd ~/servers/openlens-release
+BE=$(docker ps --format '{{.Names}}' | grep -i backend | head -1)
+docker cp scripts/backfill_site_categories.py "$BE:/tmp/backfill_site_categories.py"
+docker exec "$BE" python3 /tmp/backfill_site_categories.py
+```
+
+Expected output: `backfill done: <rewritten> rewritten of <total> documents`.
+
+**Verify** with a category census (same host):
+
+```bash
+PGCONT=$(docker ps --format '{{.Names}}' | grep -i postgres | head -1)
+docker exec -i "$PGCONT" psql -U openlens -d openlens -t -c \
+  "SELECT metadata->>'site_category', COUNT(*) FROM public.documents GROUP BY 1 ORDER BY 2 DESC;"
+```
+
+Host-venv alternative (only when the checkout has its own `.venv`
+with the project installed): `source .venv/bin/activate`, then
+`python3 scripts/backfill_site_categories.py` from the repo root.
