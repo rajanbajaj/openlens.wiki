@@ -11,6 +11,18 @@ and same-domain scope. Claimed rows carry an owner lease
 (`frontier.lease_ttl_s`, heartbeat every TTL/3); only expired
 leases are requeued.
 
+```mermaid
+stateDiagram-v2
+    [*] --> queued: seed / discover / requeue
+    queued --> active: claim (owner lease, 120 s TTL)
+    active --> done: fetch + index ok
+    active --> failed: terminal failure
+    active --> queued: lease expiry → requeue
+    failed --> queued: requeue (attempts reset, error cleared)
+    queued --> skipped: bulk domain skip
+    failed --> [*]: purge domain history
+```
+
 ## Discovery and freshness
 
 - Sitemap/RSS discovery feeds per domain config, run on an
@@ -34,7 +46,7 @@ a deep drain is expected; flapping membership afterwards means a
 drain outran `max_poll_interval_ms` (900 s) and the broker kicked
 the member mid-drain. Watch heartbeats + `queue_depth`, not the
 member count — see
-[kafka-group-fewer-members-than-crawlers](https://github.com/rajanbajaj/openlens/blob/main/docs/troubleshoots/kafka-group-fewer-members-than-crawlers.md).
+[`kafka-group-fewer-members-than-crawlers`](../troubleshoots/kafka-group-fewer-members-than-crawlers.md).
 
 ## Fetch outcomes, retries, and trap defense
 
@@ -57,6 +69,26 @@ ships at 3.0 s), `max_depth` caps link-following, `allow: false`
 cuts the host entirely. For never-succeed hosts (bot-wall 401s,
 tarpitted timeouts) prefer `deny_domains`/tight budgets over
 repeated full-price failures.
+
+## Failed-domain operations
+
+`GET /frontier/failed/domains` rolls failed rows up by host with
+per-host counts and the most common reason each (paginated, open
+read). Each row offers four admin-only actions, all fail-closed on
+malformed host lists:
+
+- **Requeue** (`POST /frontier/domains/requeue`) — failed rows back
+  to queued with attempts reset and the error cleared (reseed
+  semantics), so the host actually refetches.
+- **Flush** (`POST /frontier/domains/purge`) — deletes the host's
+  failed history only; queued/active/done rows are untouched.
+  Confirm in the UI: irreversible.
+- **Skip** (`POST /frontier/domains/skip`) — marks the host's queued
+  rows skipped with a naming `last_error`.
+- **Block** — no endpoint: the admin UI reads the `indexing` config
+  doc, merges the host into `deny_domains` (deduped, lowercased),
+  and PUTs it back. Policy gates apply on the next claim; workers
+  pick the config up on refresh.
 
 ## Scaling crawler throughput
 
